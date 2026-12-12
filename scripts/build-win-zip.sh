@@ -21,6 +21,12 @@ if [ -z "$PYTHON_BIN" ]; then
   exit 2
 fi
 
+# Windows 上 Python 默认按 ANSI 代码页（cp1252/cp936）编码 stdout，脚本内多处
+# 会打印中文（品牌化日志、提示文案），遇到代码页无法表示的字符即抛
+# UnicodeEncodeError 使 staging 失败。强制 UTF-8 覆盖全部 Python 调用。
+export PYTHONIOENCODING=utf-8
+export PYTHONUTF8=1
+
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$DIR"
 mkdir -p release/windows
