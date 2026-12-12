@@ -8,6 +8,11 @@ const ALLOWED_WORKBUDDY_PROCESS_NAMES = new Set([
   'workbuddy.exe',
   'workbuddyai.exe',
   'codebuddy.exe',
+  // WorkBuddy 5.12+ 安装根目录的 WorkBuddy.exe 变为 activation launcher，
+  // 真正 Electron 主程序位于 versions\<version>\WorkBuddy-app.exe。
+  // 进程名随之变化，必须纳入白名单，否则官方目标的进程校验会拒绝真实主程序。
+  'workbuddy-app.exe',
+  'workbuddyai-app.exe',
 ]);
 
 function detectWindowsPrivilege(run = spawnSync) {

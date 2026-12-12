@@ -136,6 +136,28 @@ function wdCompatWindowsExeCandidates(options = {}) {
   const profileId = String(options.profileId || process.env.WBSWITCH_PROFILE || 'workbuddy-cn').trim().toLowerCase();
   const configured = String(options.configured || '').trim();
   const candidates = [];
+  // WorkBuddy 5.12+ 把根目录 WorkBuddy.exe 换成 activation launcher（只输出
+  // activation-log 后 exit=0，不再执行 --wd-compat-print-key）。真正的 Electron
+  // 主程序位于 versions\<version>\WorkBuddy-app.exe。自动发现并优先使用最新版本，
+  // 避免依赖环境变量随守护进程重启传递（用户级 env 不会被已启动的 watchdog 继承）。
+  const versionRoots = [
+    pathApi.join(localAppData, 'Programs', 'WorkBuddy', 'versions'),
+    pathApi.join(localAppData, 'Programs', 'WorkBuddyAI', 'versions'),
+  ];
+  const discovered = [];
+  for (const versionRoot of versionRoots) {
+    let versionDirs = [];
+    try { versionDirs = fs.readdirSync(versionRoot, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name); } catch (_) {}
+    versionDirs.sort((a, b) => (Number(b) || 0) - (Number(a) || 0) || String(b).localeCompare(String(a)));
+    for (const version of versionDirs) {
+      let files = [];
+      try { files = fs.readdirSync(pathApi.join(versionRoot, version)); } catch (_) {}
+      for (const file of files) {
+        if (/-app\.exe$/i.test(file)) discovered.push(pathApi.join(versionRoot, version, file));
+      }
+    }
+  }
+  candidates.push(...discovered);
   // CodeBuddy cannot expose WorkBuddy's storage binding. Keep both official
   // WorkBuddy binaries available as key providers when importing their
   // encrypted account backups into a CodeBuddy profile.
@@ -150,7 +172,10 @@ function wdCompatWindowsExeCandidates(options = {}) {
 }
 
 function wdCompatExeCandidates() {
-  if (process.env.WORKDADDY_WB_EXE) return [process.env.WORKDADDY_WB_EXE];
+  // WORKDADDY_WB_EXE 不再短路返回：它指向的历史版本目录会被 WorkBuddy 升级删除，
+  // 一旦短路就绕开 versions 自动发现，导致「未找到 WorkBuddy 可执行文件」。
+  // 改为普通候选之一，且仅在文件仍存在时由 wdCompatStaticKey 采纳。
+  const envOverride = String(process.env.WORKDADDY_WB_EXE || '').trim();
   const home = os.homedir();
   if (IS_MAC) {
     const apps = [];
@@ -163,13 +188,18 @@ function wdCompatExeCandidates() {
   }
   if (IS_WIN) {
     const configured = wdCompatConfiguredExe();
-    return wdCompatWindowsExeCandidates({
+    const list = wdCompatWindowsExeCandidates({
       localAppData: process.env.LOCALAPPDATA || '',
       profileId: process.env.WBSWITCH_PROFILE || 'workbuddy-cn',
       configured,
     });
+    // 环境变量作为后备候选：即使指向已被升级删除的旧版本，也只会被 existsSync 跳过，
+    // 不再阻断 versions 自动发现列表。
+    if (envOverride) list.push(envOverride);
+    return [...new Set(list.filter(Boolean))];
   }
-  return ['/opt/WorkBuddy/workbuddy', '/opt/WorkBuddy/workbuddy-ai'];
+  const base = ['/opt/WorkBuddy/workbuddy', '/opt/WorkBuddy/workbuddy-ai'];
+  return envOverride ? [envOverride, ...base] : base;
 }
 
 function wdCompatStaticKey() {
@@ -791,6 +821,24 @@ function importModels(targetFile, sourceFile) {
   }
   if (imported.length) writeModelsFile(target, target.models);
   return { imported, skipped, official: target.models.map((model, index) => Object.assign({ index }, sanitizeModel(model, { revealKey: true }))) };
+}
+
+/**
+ * 安全读取 JSON 文件：文件缺失、为空、或内容损坏（含 BOM/尾随垃圾/半写）
+ * 时返回 fallback 而非抛异常，避免损坏的配置/缓存文件拖垮接口或守护进程。
+ * 选项：
+ *   stripBom   去掉 UTF-8 BOM（Windows 记事本另存常见）
+ *   validate   额外校验（返回 true 才采纳），失败即回退
+ */
+function readJsonSafe(file, fallback = null, options = {}) {
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch (_) { return fallback; }
+  if (options.stripBom !== false && text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+  if (!text || !text.trim()) return fallback;
+  let value;
+  try { value = JSON.parse(text); } catch (_) { return fallback; }
+  if (typeof options.validate === 'function' && !options.validate(value)) return fallback;
+  return value;
 }
 
 function readMeta(dataDir) {
@@ -2041,6 +2089,35 @@ function switchTo(dataDir, uid, log = () => {}) {
       throw new Error(`写入登录文件失败: ${(e2.message || e2).toString().slice(0, 200)}`);
     }
   }
+  // 跨版本兼容双写：5.13.0+ 读 ~/.workbuddy/auth，旧版读 CodeBuddyExtension。
+  // 主写入已完成后，把同一份 raw 同步到另一个路径（若存在且与主路径不同），
+  // 保证任一客户端版本启动时都读到一致的当前账号。失败不阻断主流程（主路径已成功）。
+  try {
+    const alt = ACTIVE_PROFILE && ACTIVE_PROFILE.authFileAlt;
+    if (alt && path.resolve(alt) !== path.resolve(target)) {
+      const altTmp = alt + '.wbswitch.tmp';
+      fs.mkdirSync(path.dirname(alt), { recursive: true });
+      fs.writeFileSync(altTmp, raw, { mode: 0o600 });
+      fs.renameSync(altTmp, alt);
+      try { fs.chmodSync(alt, 0o600); } catch (_) {}
+    }
+  } catch (e) {
+    log(`[switch] 兼容路径写入跳过: ${(e && e.message || e).toString().slice(0, 160)}`);
+  }
+  // 切换自检：写完必须能重新读出同一 uid，否则说明写错文件/内容被截断，
+  // 明确报错而不是静默「成功」——这正是 5.13.0 迁移路径时切号假成功的教训。
+  try {
+    const verify = parseAuthFile(target);
+    // authRecordFromJson 返回扁平结构：{uid, accountId, ...}
+    const verifyUid = verify ? String(verify.uid || '') : '';
+    if (!verify || verifyUid !== String(uid)) {
+      throw new Error(`登录文件写入后校验失败(期望 ${uid} 实得 ${verifyUid || '空'})，请重试切换`);
+    }
+  } catch (e) {
+    throw e instanceof Error && /校验失败/.test(e.message)
+      ? e
+      : new Error(`登录文件写入后无法回读校验: ${(e && e.message || e).toString().slice(0, 160)}`);
+  }
   // Legacy call shape retained for source-compatible launchers: retireLogoutMarker(log);
   retireLogoutMarker(log, target);
   updateMeta(dataDir, {
@@ -2060,6 +2137,7 @@ function switchTo(dataDir, uid, log = () => {}) {
 }
 
 module.exports = {
+  readJsonSafe,
   isWbEncryptedEnvelope, // [wd-compat]
   wdCompatExeCandidates, // [wd-compat]
   wdCompatWindowsExeCandidates, // [wd-compat]

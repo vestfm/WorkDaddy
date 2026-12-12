@@ -147,6 +147,7 @@ const {
   getAccountOrder,
   setAccountOrder,
   setAccountNote,
+  readJsonSafe,
 } = require('./lib.js');
 const { createThirdPartyImport } = require('./third-party-models.js');
 const { extractCreditSegments, sortCreditSegments, mergeCreditSegments, parseEnterpriseUsage, ENTERPRISE_EDITIONS } = require('./credit-segments.js');
@@ -176,7 +177,7 @@ const {
   telemetryEnvironmentOverride,
 } = require('./sentry-report.js');
 const { createUsageReporter } = require('./usage-report.js');
-const { getProfile, profileDataDir, listInstalledModelSources, sharedDataDir } = require('./profiles.js');
+const { getProfile, profileDataDir, listInstalledModelSources, sharedDataDir, discoverVersionedWorkBuddy } = require('./profiles.js');
 const plat = require('./platform.js');
 const { readWorkBuddyTarget } = require('./workbuddy-target.js');
 const { BINDING, createRendererApiBridge, rendererBridgeSource } = require('./renderer-api-bridge.js');
@@ -548,8 +549,11 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // #507: explicit cleanup of old Windows client temp files, only before a verified cold launch.
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
-const DAEMON_VERSION = '1.2.88';
-const DAEMON_BUILD_ID = 'release-1.2.88-sidebar-indexed-sessions';
+// 1.2.192：适配 WorkBuddy 5.13.0 的登录凭据路径迁移（CodeBuddyExtension → ~/.workbuddy/auth），
+// 按客户端特征文件动态探测活跃 auth 目录、跨版本双写，并在切换后回读自检，
+// 修复「切号后 UI 仍是旧账号」的假成功。版本号必须递增以触发旧 daemon 重启。
+const DAEMON_VERSION = '1.2.192';
+const DAEMON_BUILD_ID = 'release-1.2.192-auth-path-migration';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
@@ -759,7 +763,7 @@ async function selectCdpPort(logFn = log) {
  * 面板红点提示 → 用户点更新 → daemon 下载 dmg + SHA-256 校验 → 挂载拷贝出新 app →
  * 写 apply-update.sh 由独立脚本接管替换（运行中的 app 无法自删，必须由外部脚本完成）→ relaunch。
  */
-const UPDATE_REPO = process.env.WBSWITCH_UPDATE_REPO || 'babygoton/WorkDaddy';
+const UPDATE_REPO = process.env.WBSWITCH_UPDATE_REPO || 'vestfm/WorkDaddy';
 // 更新源降级链：GitHub 优先，请求失败（超时/非 200/解析失败）自动降级 Gitee 国内镜像。
 // 检测与下载始终使用同一个源；下载 URL 只允许从这两个白名单 origin 派生，不信任响应里的任意 URL。
 const UPDATE_SOURCES = [
@@ -3047,13 +3051,43 @@ function queryWindowsWorkBuddyProcesses() {
 
 function resolveWorkBuddyBinary() {
   if (!IS_WIN) return WORKBUDDY_BINARY;
-  if (wbBinaryCache) return wbBinaryCache;
+  // 缓存失效兜底：daemon 长驻期间客户端可能自动升级，旧版本目录被删除。
+  // 缓存路径一旦不再存在必须丢弃并重新发现最新版本，避免账号切换/重启指向
+  // 已消失的 exe。同时刷新 PROFILE.appPath 与进程名集合（两者均为可变对象）。
+  if (wbBinaryCache) {
+    try { if (fs.existsSync(wbBinaryCache)) return wbBinaryCache; } catch (_) {}
+    wbBinaryCache = null;
+    if (PROFILE.configuredTarget && PROFILE.appPath) {
+      try {
+        const refreshed = discoverVersionedWorkBuddy(readWorkBuddyTarget({ dataDir: DATA_DIR, profileId: PROFILE.id }).binary || PROFILE.appPath, process.platform);
+        if (refreshed && fs.existsSync(refreshed.binary)) {
+          PROFILE.appPath = refreshed.binary;
+          PROFILE.targetVersion = refreshed.version;
+          for (const n of refreshed.processNames) PROFILE_BINARY_NAMES.add(String(n).toLowerCase());
+          log(`[compat] 客户端已升级，重新发现主程序: ${refreshed.binary} (v${refreshed.version})`);
+        }
+      } catch (_) { /* 重发现失败时继续走下方常规解析 */ }
+    }
+  }
   const tryFile = (p) => {
     try {
-      const candidate = String(p || '').trim().replace(/^"(.*)"(?:,\d+)?$/, '$1').replace(/,\d+$/, '');
+      let candidate = String(p || '').trim().replace(/^"(.*)"(?:,\d+)?$/, '$1').replace(/,\d+$/, '');
       if (!candidate || !fs.existsSync(candidate)) return null;
-      const resolved = resolveWindowsExecutable(candidate);
-      const name = path.win32.basename(resolved).toLowerCase();
+      let resolved = resolveWindowsExecutable(candidate);
+      let name = path.win32.basename(resolved).toLowerCase();
+      // 官方目标可能指向安装根的 activation launcher（WorkBuddy.exe）。
+      // 5.12+ 真主程序位于 versions\<version>\WorkBuddy-app.exe；配置中的
+      // launcher 路径会被 PROFILE.appPath 自动解析为版本目录主程序。
+      // 不能只在 name 不在集合时才替换：launcher 名字本身也在集合里，
+      // 若原样返回 launcher，后续 sameConfiguredInstall 会把「运行于版本目录」
+      // 误判为「另一安装目录」而拒绝切换/重启。因此官方目标一律优先采用
+      // 已解析的 PROFILE.appPath（存在且可验证时）。
+      if (PROFILE.configuredTarget && PROFILE.appPath && fs.existsSync(PROFILE.appPath) &&
+          PROFILE_BINARY_NAMES.has(path.win32.basename(PROFILE.appPath).toLowerCase())) {
+        const preferred = resolveWindowsExecutable(PROFILE.appPath);
+        const preferredName = path.win32.basename(preferred).toLowerCase();
+        if (PROFILE_BINARY_NAMES.has(preferredName)) return preferred;
+      }
       return PROFILE_BINARY_NAMES.has(name) ? resolved : null;
     } catch (_) {
       return null;
@@ -3063,7 +3097,22 @@ function resolveWorkBuddyBinary() {
   const psCmd = (cmd) => execFileSync('powershell', ['-NoProfile', '-Command', cmd], { encoding: 'utf8', timeout: 8000, windowsHide: true });
   const runningBin = selectRunningProfileBinary(PROFILE_BINARY_NAMES, queryWindowsWorkBuddyProcesses());
   const configuredTarget = readWorkBuddyTarget({ dataDir: DATA_DIR, profileId: PROFILE.id });
-  const configuredBin = tryFile(configuredTarget.binary);
+  let configuredBin = tryFile(configuredTarget.binary);
+  // 升级中间态容错：客户端自动升级期间，配置记录的旧 launcher/旧版本目录可能
+  // 已被删除或尚未写入。此时不应立即失败，而是按配置路径的安装根重新发现最新
+  // 可用版本主程序；发现成功则刷新 PROFILE 并采用，实在没有才报错。
+  if (configuredTarget.configured && !configuredBin && configuredTarget.binary) {
+    try {
+      const refreshed = discoverVersionedWorkBuddy(configuredTarget.binary, process.platform);
+      if (refreshed && fs.existsSync(refreshed.binary)) {
+        PROFILE.appPath = refreshed.binary;
+        PROFILE.targetVersion = refreshed.version;
+        for (const n of refreshed.processNames) PROFILE_BINARY_NAMES.add(String(n).toLowerCase());
+        configuredBin = tryFile(refreshed.binary);
+        log(`[compat] 配置路径不可用，已重新发现主程序: ${refreshed.binary} (v${refreshed.version})`);
+      }
+    } catch (_) { /* 重发现失败则走下方原报错 */ }
+  }
   if (configuredTarget.configured && !configuredBin) {
     throw new Error('workbuddy-target.json 指定的路径不是可验证的当前 profile 主程序；登录信息未修改');
   }
