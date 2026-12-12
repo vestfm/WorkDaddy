@@ -37,15 +37,13 @@ jobs:
         run: |
           # 不用 grep -q $'\r'：Windows Git Bash 的 GNU grep 3.0 对含多字节
           # （中文）内容的 CRLF 文件匹配 \r 不可靠，会把正确文件误判为裸 LF。
-          # 改用 coreutils 等价判定：去掉所有 CR 后与原文件逐字节相同 == 无 CR。
+          # 也不用 awk /\r$/：Windows 版 awk 以文本模式读文件时会先剥离 \r，
+          # 该模式恒不匹配。只用 coreutils 等价判定：
+          # tr -d '\r' 逐字节替换后与原文件完全相同 == 原文件没有任何 CR。
           fail=0
           for f in scripts/*.cmd; do
             if tr -d '\r' < "$f" | cmp -s - "$f"; then
               echo "::error::$f 不是 CRLF，无法在 Windows 使用，请转换"
-              fail=1
-            fi
-            if ! LC_ALL=C awk 'BEGIN{ok=0} { if (sub(/\r$/,"")) ok=1 } END{ exit (ok?0:1) }' "$f" 2>/dev/null; then
-              echo "::error::$f 缺少 CR 行尾"
               fail=1
             fi
           done
