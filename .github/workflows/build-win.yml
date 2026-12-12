@@ -35,12 +35,21 @@ jobs:
       - name: 校验 CRLF（cmd 必须 CRLF，否则 cmd.exe 解析括号块会失败）
         shell: bash
         run: |
+          # 不用 grep -q $'\r'：Windows Git Bash 的 GNU grep 3.0 对含多字节
+          # （中文）内容的 CRLF 文件匹配 \r 不可靠，会把正确文件误判为裸 LF。
+          # 改用 coreutils 等价判定：去掉所有 CR 后与原文件逐字节相同 == 无 CR。
+          fail=0
           for f in scripts/*.cmd; do
-            if ! grep -q $'\r' "$f"; then
+            if tr -d '\r' < "$f" | cmp -s - "$f"; then
               echo "::error::$f 不是 CRLF，无法在 Windows 使用，请转换"
-              exit 1
+              fail=1
+            fi
+            if ! LC_ALL=C awk 'BEGIN{ok=0} { if (sub(/\r$/,"")) ok=1 } END{ exit (ok?0:1) }' "$f" 2>/dev/null; then
+              echo "::error::$f 缺少 CR 行尾"
+              fail=1
             fi
           done
+          if [ "$fail" -ne 0 ]; then exit 1; fi
           echo "所有 .cmd 均为 CRLF ✓"
 
       - name: 解析版本号
