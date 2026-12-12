@@ -80,7 +80,21 @@ jobs:
         shell: bash
         env:
           WORKDADDY_BUILD_VERSION: ${{ steps.ver.outputs.version }}
-        run: bash scripts/build-win-zip.sh
+        run: |
+          # build-win-zip.sh 不带 profile 参数时默认遍历 4 个 profile
+          # （workbuddy-cn/workbuddy-ai/codebuddy-cn/codebuddy-intl），
+          # 会额外产出 CodeDaddy-*.zip；而后续「确认产物齐备」只期望
+          # WorkDaddy/WorkDaddy-AI 共 4 个文件，Compare-Object 因此失败。
+          # 本 workflow 只发 WorkDaddy 双包，显式限定 profile 范围。
+          for p in workbuddy-cn workbuddy-ai; do
+            WORKDADDY_BUILD_PROFILE="$p" bash scripts/build-win-zip.sh
+          done
+
+      - name: 清理非发行 profile 的构建残留（确保产物集合精确）
+        shell: bash
+        run: |
+          rm -f release/windows/CodeDaddy-*.zip release/windows/CodeDaddy-CN-*.zip 2>/dev/null || true
+          ls -1 release/windows/ 2>/dev/null || true
 
       - name: 安装 Inno Setup
         shell: pwsh
